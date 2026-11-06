@@ -161,12 +161,14 @@
  }
 
  ndk::ScopedAStatus Power::setBoost(Boost type, int32_t durationMs) {
-     (void)durationMs;
      if (type == Boost::INTERACTION) {
          // Touch boost via the legacy perfd path (same handling as
          // setMode(INTERACTIVE)); legacy interaction() applies its
-         // own default duration.
+         // own default duration. Laminar adds a short GPU floor on top
+         // so the first frames of a gesture do not wait for the GPU
+         // clock to ramp up.
          power_hint(POWER_HINT_INTERACTION, NULL);
+         LaminarController::interaction(durationMs);
      }
      return ndk::ScopedAStatus::ok();
  }
