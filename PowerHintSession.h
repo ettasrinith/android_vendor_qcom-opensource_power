@@ -8,7 +8,11 @@
 
 #include <unordered_map>
 #include <set>
+#include <memory>
 #include <mutex>
+
+#include "Laminar.h"
+
 #include <aidl/android/hardware/power/WorkDuration.h>
 #include <aidl/android/hardware/power/SessionHint.h>
 #include <aidl/android/hardware/power/SessionMode.h>
@@ -65,5 +69,6 @@ private:
     unsigned int mConsecutiveDownCount;
     int mTLBHandle;
     int mTLBoostSum;
+    std::unique_ptr<LaminarController> mLaminar;
 };
 #endif /* __POWERHINTSESSION__ */

@@ -47,6 +47,7 @@
 
  #include "Power.h"
  #include "PowerHintSession.h"
+#include "Laminar.h"
  #include "utils.h"
 
  #include <android-base/file.h>
@@ -122,6 +123,7 @@
              break;
          case Mode::EXPENSIVE_RENDERING:
              set_expensive_rendering(enabled);
+             LaminarController::setExpensiveRendering(enabled);
              break;
          case Mode::INTERACTIVE:
              setInteractive(enabled);
@@ -147,11 +149,8 @@
  #endif
      switch(type){
          case Mode::EXPENSIVE_RENDERING:
-             if (is_expensive_rendering_supported()) {
-                 *_aidl_return = true;
-             } else {
-                 *_aidl_return = false;
-             }
+             // Always advertise support; surfaceflinger only sends the hint when we do.
+             *_aidl_return = true;
              break;
  #ifdef TAP_TO_WAKE_NODE
          case Mode::DOUBLE_TAP_TO_WAKE:
