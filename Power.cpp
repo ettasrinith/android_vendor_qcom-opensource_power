@@ -52,9 +52,6 @@
 
  #include <android-base/file.h>
  #include <android-base/logging.h>
- #include <fmq/AidlMessageQueue.h>
- #include <fmq/EventFlag.h>
- #include <thread>
 
  #include <aidl/android/hardware/power/BnPower.h>
  #include <android/binder_manager.h>
@@ -64,13 +61,9 @@
  using ::aidl::android::hardware::power::IPower;
  using ::aidl::android::hardware::power::Mode;
  using ::aidl::android::hardware::power::Boost;
- using ::aidl::android::hardware::common::fmq::MQDescriptor;
- using ::aidl::android::hardware::common::fmq::SynchronizedReadWrite;
- using ::aidl::android::hardware::power::ChannelMessage;
  using ::aidl::android::hardware::power::CompositionData;
  using ::aidl::android::hardware::power::CompositionUpdate;
- using ::android::AidlMessageQueue;
-
+ 
  using ::ndk::ScopedAStatus;
  using ::ndk::SharedRefBase;
 
@@ -122,7 +115,7 @@
              LOG(INFO) << "Mode " << static_cast<int32_t>(type) << "Not Supported";
              break;
          case Mode::EXPENSIVE_RENDERING:
-             set_expensive_rendering(enabled);
+             // Laminar owns the leased GPU floor; no perfd 0x10A5 double-vote/baseline race.
              LaminarController::setExpensiveRendering(enabled);
              break;
          case Mode::INTERACTIVE:
@@ -251,20 +244,11 @@
      return out;
  }
 
- ndk::ScopedAStatus Power::getSessionChannel(int32_t, int32_t, ChannelConfig* _aidl_return) {
-     static AidlMessageQueue<ChannelMessage, SynchronizedReadWrite> stubQueue{20, true};
-     static std::thread stubThread([&] {
-         ChannelMessage data;
-         // This loop will only run while there is data waiting
-         // to be processed, and blocks on a futex all other times
-         while (stubQueue.readBlocking(&data, 1, 0)) {
-         }
-     });
-     _aidl_return->channelDescriptor = stubQueue.dupeDesc();
-     _aidl_return->readFlagBitmask = 0x01;
-     _aidl_return->writeFlagBitmask = 0x02;
-     _aidl_return->eventFlagDescriptor = std::nullopt;
-     return ndk::ScopedAStatus::ok();
+ ndk::ScopedAStatus Power::getSessionChannel(int32_t, int32_t, ChannelConfig*) {
+     // Laminar ADPF runs over Binder (PowerHintSessionImpl). Returning
+     // unsupported makes the framework fall back to Binder instead of
+     // silently dropping hints into a stub FMQ consumer.
+     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
  }
 
  ndk::ScopedAStatus Power::closeSessionChannel(int32_t, int32_t) {
@@ -306,9 +290,9 @@
                                              .isGpuSupported = true,
                                              .cpuMinIntervalMillis = 1000,
                                              .gpuMinIntervalMillis = 1000,
-                                             .cpuMinCalculationWindowMillis = 50,
+                                             .cpuMinCalculationWindowMillis = CPU_MIN_DURATION_MS,
                                              .cpuMaxCalculationWindowMillis = CPU_MAX_DURATION_MS,
-                                             .gpuMinCalculationWindowMillis = 50,
+                                             .gpuMinCalculationWindowMillis = GPU_MIN_DURATION_MS,
                                              .gpuMaxCalculationWindowMillis = GPU_MAX_DURATION_MS,
                                              .cpuMaxTidCount = 5,
                                      }};
