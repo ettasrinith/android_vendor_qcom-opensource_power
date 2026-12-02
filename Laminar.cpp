@@ -396,11 +396,17 @@ void LaminarController::reset() {
 void LaminarController::applyLocked(int value) {
     if (mApplied >= 0 && std::abs(value - mApplied) < kApplyThreshold && value != 0) return;
     if (value == mApplied) return;
+    bool appliedAny = false;
+    bool liveFailed = false;
     for (int32_t tid : mThreads) {
         if (tid <= 0) continue;
-        if (!setUtilMin(tid, value) && errno != ESRCH) {
+        if (setUtilMin(tid, value)) {
+            appliedAny = true;
+        } else if (errno != ESRCH) {
+            liveFailed = true;
             PLOG(WARNING) << "sched_setattr uclamp.min " << value << " on " << tid;
         }
     }
-    mApplied = value;
+    // Do not mark mApplied if every live thread failed (e.g. EPERM) so retries stay enabled.
+    if (appliedAny || !liveFailed) mApplied = value;
 }
