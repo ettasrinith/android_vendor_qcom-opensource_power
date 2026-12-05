@@ -230,7 +230,7 @@
          *_aidl_return = nullptr;
          return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
      }
-     *_aidl_return = setPowerHintSession(tgid, uid, threadIds, durationNanos);
+     *_aidl_return = setPowerHintSession(tgid, uid, threadIds, durationNanos, SessionTag::OTHER);
      return ndk::ScopedAStatus::ok();
  }
 
@@ -238,12 +238,18 @@
          int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
          SessionTag tag, SessionConfig* config, std::shared_ptr<IPowerHintSession>* _aidl_return)
  {
+     LOG(INFO) << "Power createHintSessionWithConfig";
      if (tag != SessionTag::OTHER && tag != SessionTag::SURFACEFLINGER && tag != SessionTag::HWUI && tag != SessionTag::GAME) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
      }
-     auto out = createHintSession(tgid, uid, threadIds, durationNanos, _aidl_return);
+     if (threadIds.empty()) {
+        LOG(ERROR) << "Error: threadIds.size() shouldn't be 0";
+        *_aidl_return = nullptr;
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+     *_aidl_return = setPowerHintSession(tgid, uid, threadIds, durationNanos, tag);
      static_cast<PowerHintSessionImpl*>(_aidl_return->get())->getSessionConfig(config);
-     return out;
+     return ndk::ScopedAStatus::ok();
  }
 
  ndk::ScopedAStatus Power::getSessionChannel(int32_t, int32_t, ChannelConfig*) {
@@ -278,7 +284,7 @@
                                      .usesSessions = true,
                                      .modes = 0b11001100,
                                      .boosts = 0b0,
-                                     .sessionHints = 0b1100001111,
+                                     .sessionHints = 0b1111101111,
                                      .sessionModes = 0b0011,
                                      .sessionTags = 0b001111,
                                      .compositionData = {

@@ -7,16 +7,11 @@
 #include "hint-data.h"
 #include "performance.h"
 #include "utils.h"
-#include <dlfcn.h>
 #include <cmath>
 #include <algorithm>
 #include <android-base/logging.h>
 #include <android/binder_manager.h>
 #include "android/binder_auto_utils.h"
-#include <aidl/vendor/qti/hardware/display/config/IDisplayConfig.h>
-
-using aidl::vendor::qti::hardware::display::config::IDisplayConfig;
-using aidl::vendor::qti::hardware::display::config::DisplayType;
 
 #define LOG_TAG "QTI PowerHAL"
 
@@ -137,9 +132,12 @@ bool isSessionActive(PowerHintSessionImpl* session) {
     return it != mPowerHintSessions.end() && it->second == 1;
 }
 
-std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos){
+std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(
+        int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
+        aidl::android::hardware::power::SessionTag tag){
     LOG(INFO) << "setPowerHintSession ";
-    std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> mPowerSession = ndk::SharedRefBase::make<PowerHintSessionImpl>(tgid, uid, threadIds, durationNanos);
+    std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> mPowerSession =
+            ndk::SharedRefBase::make<PowerHintSessionImpl>(tgid, uid, threadIds, durationNanos, tag);
 
     if(mPowerSession == nullptr) {
         return nullptr;
@@ -148,7 +146,7 @@ std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintS
 }
 
 int64_t getSessionPreferredRate(){
-    return 16666666L;
+    return 8333333L;
 }
 
 void setSessionActivity(PowerHintSessionImpl* session, bool flag) {
@@ -199,36 +197,23 @@ bool initTopAppInfo(std::string &topAppName) {
     return send_perf_get_feedback(VENDOR_FEEDBACK_WORKLOAD_TYPE, topAppName.c_str()) == GAME_WORKLOAD_TYPE;
 }
 
-void initSupportedFps(std::vector<int32_t> &supportedFps) {
-    ndk::SpAIBinder binder(AServiceManager_checkService("vendor.qti.hardware.display.config.IDisplayConfig/default"));
-    if(binder.get() == nullptr) {
-        LOG(ERROR) << "DisplayConfig AIDL is not available";
-        return;
-    }
-    auto aidlDisplayConfigIntf = IDisplayConfig::fromBinder(binder);
-    if(aidlDisplayConfigIntf == nullptr) {
-        LOG(ERROR) << "Failed to obtain DisplayConfig interface";
-        return;
-    }
-    ndk::ScopedAStatus status = aidlDisplayConfigIntf->getSupportedDisplayRefreshRates(DisplayType::PRIMARY, &supportedFps);
-    if(!status.isOk()) {
-        LOG(ERROR) << "Failed to get supported display refresh rates";
-        return;
-    }
-    std::sort(supportedFps.begin(), supportedFps.end());
-    LOG(INFO) << "Supported display refresh rates: " << printValues(supportedFps, static_cast<int>(supportedFps.size()));
-}
-
-PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos){
+PowerHintSessionImpl::PowerHintSessionImpl(
+        int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
+        aidl::android::hardware::power::SessionTag tag){
+    static std::atomic<int64_t> sNextSessionId{1};
     mUid = uid;
     mTgid = tgid;
+    mSessionId = sNextSessionId.fetch_add(1, std::memory_order_relaxed);
     mThreadIds = threadIds;
 
     mEnableDebug = enableAdpfDebug();
-    mEnableAdpf = initTopAppInfo(mTopAppName);
-    mMaxBoostCount = getMaxBoostCount();
-    mBoostDurationSec = getMaxBoostDuration();
-    mMaxGraphicsPipelineThreads = getMaxPipelineNumber();
+    if (LaminarController::enabled()) {
+        mLaminar = std::make_unique<LaminarController>(threadIds, tag);
+    }
+    mEnableAdpf = mLaminar ? false : initTopAppInfo(mTopAppName);
+    mMaxBoostCount = mLaminar ? 0 : getMaxBoostCount();
+    mBoostDurationSec = mLaminar ? 0 : getMaxBoostDuration();
+    mMaxGraphicsPipelineThreads = mLaminar ? 0 : getMaxPipelineNumber();
     mNumGraphicsPipelineThreads = 0;
     mNumPowerEfficiencyThreads = 0;
     mGraphicsPipelineMode = false;
@@ -239,8 +224,6 @@ PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid, const std:
     mConsecutiveDownCount = 0;
     mTLBHandle = -1;
     mTLBoostSum = 0;
-    if (LaminarController::enabled()) mLaminar = std::make_unique<LaminarController>(threadIds);
-    initSupportedFps(mSupportedFps);
     updateTargetWorkDuration(durationNanos);
     setSessionActivity(this, true);
 }
@@ -299,7 +282,10 @@ void PowerHintSessionImpl::hintLowCpuUtil() {
 
 ndk::ScopedAStatus PowerHintSessionImpl::updateTargetWorkDuration(int64_t in_targetDurationNanos){
     if(mEnableDebug) LOG(INFO) << "PowerHintSessionImpl::updateTargetWorkDuration: " << in_targetDurationNanos;
-    if(mLaminar && in_targetDurationNanos > 0) mLaminar->setTarget(in_targetDurationNanos);
+    if(mLaminar) {
+        if(in_targetDurationNanos > 0) mLaminar->setTarget(in_targetDurationNanos);
+        return ndk::ScopedAStatus::ok();
+    }
     if(!mEnableAdpf || in_targetDurationNanos <= 0 || in_targetDurationNanos == mTargetWorkDurationNanos) {
         return ndk::ScopedAStatus::ok();
     }
@@ -313,15 +299,17 @@ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(const std::vec
     if (!isSessionActive(this)) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
-    if(mLaminar && !in_durations.empty()) {
-        const auto* longest = &in_durations[0];
-        for(const auto& duration : in_durations) {
-            if (duration.durationNanos > longest->durationNanos) {
-                longest = &duration;
+    if(mLaminar) {
+        if(!in_durations.empty()) {
+            const auto* longest = &in_durations[0];
+            for(const auto& duration : in_durations) {
+                if (duration.durationNanos > longest->durationNanos) {
+                    longest = &duration;
+                }
             }
+            if(mEnableDebug) LOG(INFO) << "PowerHintSessionImpl::reportActualWorkDuration: laminar actual = " << longest->durationNanos << " ns, cpu = " << longest->cpuDurationNanos << " ns, gpu = " << longest->gpuDurationNanos << " ns";
+            mLaminar->report(longest->durationNanos, longest->cpuDurationNanos, longest->gpuDurationNanos);
         }
-        if(mEnableDebug) LOG(INFO) << "PowerHintSessionImpl::reportActualWorkDuration: laminar actual = " << longest->durationNanos << " ns, cpu = " << longest->cpuDurationNanos << " ns, gpu = " << longest->gpuDurationNanos << " ns";
-        mLaminar->report(longest->durationNanos, longest->cpuDurationNanos, longest->gpuDurationNanos);
         return ndk::ScopedAStatus::ok();
     }
     if(!mEnableAdpf || mTargetWorkDurationNanos == -1 || in_durations.empty()) {
@@ -434,26 +422,46 @@ void PowerHintSessionImpl::boostGpu() {
 }
 
 ndk::ScopedAStatus PowerHintSessionImpl::sendHint(aidl::android::hardware::power::SessionHint hint){
+    using ::aidl::android::hardware::power::SessionHint;
     if(mEnableDebug) LOG(INFO) << "PowerHintSessionImpl::sendHint: " << static_cast<int32_t>(hint);
-    // CPU_LOAD_RESET must wake the session up if it is inactive.
-    if(mLaminar && hint == aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET &&
-            isSessionAlive(this) && !isSessionActive(this)) {
-        setSessionActivity(this, true);
-    }
-    if(mLaminar && isSessionActive(this)) {
-        switch(hint) {
-            case aidl::android::hardware::power::SessionHint::CPU_LOAD_UP:
-                mLaminar->loadUp();
-                return ndk::ScopedAStatus::ok();
-            case aidl::android::hardware::power::SessionHint::CPU_LOAD_SPIKE:
-                mLaminar->loadSpike();
-                return ndk::ScopedAStatus::ok();
-            case aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET:
-                mLaminar->rebaseline();
-                return ndk::ScopedAStatus::ok();
-            default:
-                break;
+    if(mLaminar) {
+        // CPU_LOAD_RESET / CPU_LOAD_RESUME wake an alive inactive session.
+        if((hint == SessionHint::CPU_LOAD_RESET || hint == SessionHint::CPU_LOAD_RESUME) &&
+                isSessionAlive(this) && !isSessionActive(this)) {
+            setSessionActivity(this, true);
         }
+        if(isSessionActive(this)) {
+            switch(hint) {
+                case SessionHint::CPU_LOAD_UP:
+                    mLaminar->loadUp();
+                    break;
+                case SessionHint::CPU_LOAD_DOWN:
+                    mLaminar->loadDown();
+                    break;
+                case SessionHint::CPU_LOAD_SPIKE:
+                    mLaminar->loadSpike();
+                    break;
+                case SessionHint::CPU_LOAD_RESET:
+                case SessionHint::CPU_LOAD_RESUME:
+                    mLaminar->rebaseline();
+                    break;
+                case SessionHint::GPU_LOAD_UP:
+                    mLaminar->gpuLoadUp();
+                    break;
+                case SessionHint::GPU_LOAD_DOWN:
+                    mLaminar->gpuLoadDown();
+                    break;
+                case SessionHint::GPU_LOAD_RESET:
+                    mLaminar->gpuReset();
+                    break;
+                case SessionHint::GPU_LOAD_SPIKE:
+                    mLaminar->gpuSpike();
+                    break;
+                default:
+                    break;
+            }
+        }
+        return ndk::ScopedAStatus::ok();
     }
     if(!mEnableAdpf) {
         return ndk::ScopedAStatus::ok();
@@ -498,30 +506,48 @@ ndk::ScopedAStatus PowerHintSessionImpl::setThreads(const std::vector<int32_t>& 
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
     sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
-    releaseLowCpuUtil();
-    releaseThreadPipeline();
-    mPowerEfficiencyMode = false;
-    mGraphicsPipelineMode = false;
+    if (!mLaminar) {
+        releaseLowCpuUtil();
+        releaseThreadPipeline();
+        mPowerEfficiencyMode = false;
+        mGraphicsPipelineMode = false;
+    }
     mThreadIds = threadIds;
     if(mLaminar) mLaminar->setThreads(threadIds);
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus PowerHintSessionImpl::setMode(aidl::android::hardware::power::SessionMode mode, bool enabled) {
+    using ::aidl::android::hardware::power::SessionMode;
     LOG(INFO) << "PowerHintSessionImpl::setMode: mode = " << static_cast<int>(mode) << ", enabled = " << enabled;
+    if (mLaminar) {
+        switch (mode) {
+            case SessionMode::POWER_EFFICIENCY:
+                mPowerEfficiencyMode = enabled;
+                mLaminar->setPowerEfficiency(enabled);
+                break;
+            case SessionMode::GRAPHICS_PIPELINE:
+                mGraphicsPipelineMode = enabled;
+                mLaminar->setGraphicsPipeline(enabled);
+                break;
+            default:
+                break;
+        }
+        return ndk::ScopedAStatus::ok();
+    }
     if(!mEnableAdpf) {
         return ndk::ScopedAStatus::ok();
     }
 
     switch(mode) {
-        case aidl::android::hardware::power::SessionMode::POWER_EFFICIENCY:
+        case SessionMode::POWER_EFFICIENCY:
             releaseLowCpuUtil();
             if(enabled) {
                 hintLowCpuUtil();
             }
             mPowerEfficiencyMode = enabled;
             break;
-        case aidl::android::hardware::power::SessionMode::GRAPHICS_PIPELINE:
+        case SessionMode::GRAPHICS_PIPELINE:
             releaseThreadPipeline();
             if(enabled) {
                 hintThreadPipeline();
@@ -535,6 +561,6 @@ ndk::ScopedAStatus PowerHintSessionImpl::setMode(aidl::android::hardware::power:
 }
 
 ndk::ScopedAStatus PowerHintSessionImpl::getSessionConfig(aidl::android::hardware::power::SessionConfig* _aidl_return) {
-    _aidl_return->id = 1;
+    _aidl_return->id = mSessionId;
     return ndk::ScopedAStatus::ok();
 }
