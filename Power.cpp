@@ -162,12 +162,11 @@
 
  ndk::ScopedAStatus Power::setBoost(Boost type, int32_t durationMs) {
      if (type == Boost::INTERACTION) {
-         // Touch boost via the legacy perfd path (same handling as
-         // setMode(INTERACTIVE)); legacy interaction() applies its
-         // own default duration. Laminar adds a short GPU floor on top
-         // so the first frames of a gesture do not wait for the GPU
-         // clock to ramp up.
-         power_hint(POWER_HINT_INTERACTION, NULL);
+         // Laminar-only interaction boost (upstream shape): short GPU
+         // floor for the framework-requested duration (minimum lease
+         // applies). The legacy perfd touch lock stays wired to
+         // setMode(INTERACTION) only; adding it here would stack a
+         // fixed 3000 ms CPU lock on top of this GPU floor.
          LaminarController::interaction(durationMs);
      }
      return ndk::ScopedAStatus::ok();
