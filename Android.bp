@@ -1,3 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Source-built QTI PowerHAL, adapted for the peridot Laminar controller.
+// Keep the existing service name, PowerV6 ABI, init cleanup and source
+// dependencies while migrating the service from Make to Soong.
+cc_binary {
+    name: "android.hardware.power-service",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.power-service.rc"],
+    vintf_fragments: ["power.xml"],
+
+    srcs: [
+        "power-common.c",
+        "metadata-parser.c",
+        "utils.c",
+        "list.c",
+        "hint-data.c",
+        "powerhintparser.c",
+        "Power.cpp",
+        "main.cpp",
+        "PowerHintSession.cpp",
+        "Laminar.cpp",
+    ],
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-unused-variable",
+    ] + select(soong_config_variable("qtipower", "interaction_boost"), {
+        true: ["-DINTERACTION_BOOST"],
+        default: [],
+    }) + select(soong_config_variable("qtipower", "mode_ext_lib"), {
+        any @ lib: ["-DMODE_EXT"],
+        default: [],
+    }) + select(soong_config_variable("qtipower", "tap_to_wake_node"), {
+        any @ node: ["-DTAP_TO_WAKE_NODE=\"" + node + "\""],
+        default: [],
+    }),
+
+    include_dirs: [
+        "external/libxml2/include",
+        "external/icu/icu4c/source/common",
+    ],
+
+    header_libs: [
+        "libhardware_headers",
+        "libutils_headers",
+        "display_intf_headers",
+    ],
+
+    shared_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "libfmq",
+        "libutils",
+        "liblog",
+        "libcutils",
+        "libdl",
+        "libxml2",
+        "libbase",
+        "libbinder_ndk",
+        "android.hardware.power-V6-ndk",
+    ],
+
+    static_libs: select(soong_config_variable("qtipower", "mode_ext_lib"), {
+        any @ lib: [lib],
+        default: [],
+    }),
+}
+
+// Preserve the original fuzzer's source dependencies and SUN-only scope.
+cc_fuzz {
+    name: "aidl_fuzzer_power_service",
+    enabled: select(soong_config_variable("ANDROID", "target_board_platform"), {
+        "sun": true,
+        default: false,
+    }),
+    vendor: true,
+
+    srcs: [
+        "power-common.c",
+        "metadata-parser.c",
+        "utils.c",
+        "list.c",
+        "hint-data.c",
+        "powerhintparser.c",
+        "Power.cpp",
+        "fuzzer.cpp",
+        "PowerHintSession.cpp",
+        "Laminar.cpp",
+    ],
+
+    cflags: [
+        "-Wno-unused-parameter",
+        "-Wno-unused-variable",
+    ] + select(soong_config_variable("qtipower", "interaction_boost"), {
+        true: ["-DINTERACTION_BOOST"],
+        default: [],
+    }),
+
+    include_dirs: [
+        "external/libxml2/include",
+        "external/icu/icu4c/source/common",
+    ],
+
+    header_libs: [
+        "libhardware_headers",
+        "libutils_headers",
+    ],
+
+    shared_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "libfmq",
+        "liblog",
+        "libcutils",
+        "libdl",
+        "libxml2",
+        "libbase",
+        "libutils",
+        "libbinder_ndk",
+        "android.hardware.power-V6-ndk",
+        "libbinder",
+        "libclang_rt.ubsan_standalone",
+    ],
+
+    static_libs: ["libbinder_random_parcel"],
+}
+
+// Keep the original header interface for optional device extensions.
 cc_library_headers {
     name: "qti_powerhal_headers",
     vendor_available: true,
