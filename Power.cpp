@@ -123,7 +123,11 @@
              power_hint(POWER_HINT_INTERACTION, NULL);
              break;
          case Mode::SUSTAINED_PERFORMANCE:
-             power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, (void*)(intptr_t)enabled);
+             // Not supported yet: the Cliffs entry for the AOSP sustained hint
+             // (0x1206) in powerhint.xml has no resources, so this request would
+             // be a no-op. Unadvertised in isModeSupported/supportInfo until a
+             // real sustained policy exists.
+             LOG(INFO) << "Mode SUSTAINED_PERFORMANCE Not Supported";
              break;
          case Mode::FIXED_PERFORMANCE:
              // Not supported: FIXED has a separate calibrated-bounds contract and must not share the sustained hint. Unadvertised in isModeSupported/supportInfo.
@@ -152,8 +156,11 @@
          case Mode::DOUBLE_TAP_TO_WAKE:
  #endif
          case Mode::INTERACTIVE:
-         case Mode::SUSTAINED_PERFORMANCE:
              *_aidl_return = true;
+             break;
+         case Mode::SUSTAINED_PERFORMANCE:
+             // Unadvertised until the Cliffs sustained-performance hint has a real policy.
+             *_aidl_return = false;
              break;
          case Mode::FIXED_PERFORMANCE:
              // Unadvertised until separate calibrated bounds exist; do not route to the sustained hint.
@@ -294,7 +301,7 @@
  ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
      static SupportInfo supportInfo = {
                                      .usesSessions = true,
-                                     .modes = 0b11001000, // INTERACTIVE+SUSTAINED+EXPENSIVE_RENDERING; FIXED_PERFORMANCE bit cleared (unadvertised)
+                                     .modes = 0b11000000, // EXPENSIVE_RENDERING(6)+INTERACTIVE(7); SUSTAINED(2) and FIXED(3) bits clear (unadvertised)
                                      .boosts = 0b1, // INTERACTION
                                      .sessionHints = 0b1111101111,
                                      .sessionModes = 0b0011,
