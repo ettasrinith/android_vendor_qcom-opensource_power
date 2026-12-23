@@ -73,6 +73,7 @@ constexpr int kExpensiveRenderingLeaseMs = 100;
 constexpr auto kExpensiveStreamGap = std::chrono::milliseconds(50);
 // Input events renew the touch vote about every 100 ms while a finger is down
 constexpr int kInteractionGpuLeaseMs = 150;
+constexpr int kInteractionGpuLeaseMaxMs = 5000; // clamp: a malformed framework duration must not lease the GPU floor indefinitely
 
 // Discover supported levels once; only floor transitions write sysfs afterward.
 const std::vector<int64_t>& gpuStepsHz() {
@@ -277,7 +278,7 @@ void LaminarController::setExpensiveRendering(bool expected) {
 }
 
 void LaminarController::interaction(int32_t durationMs) {
-    setGpuVote(&gInteractionOwner, 1, std::max(durationMs, kInteractionGpuLeaseMs));
+    setGpuVote(&gInteractionOwner, 1, std::min(std::max(durationMs, kInteractionGpuLeaseMs), kInteractionGpuLeaseMaxMs));
 }
 
 void LaminarController::setThreads(const std::vector<int32_t>& threads) {
