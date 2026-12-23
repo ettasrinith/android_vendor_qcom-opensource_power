@@ -25,6 +25,11 @@ class LaminarController {
                     aidl::android::hardware::power::SessionTag::OTHER);
     ~LaminarController();
 
+    // Startup/debug switch (vendor.power.laminar.enabled, default true).
+    // Read at session creation and at the static entry points; already-created
+    // sessions keep their controller until reset/close. Not a runtime kill
+    // switch: flipping it does not affect live sessions, advertised caps or
+    // in-flight GPU votes.
     static bool enabled();
     static void setExpensiveRendering(bool expected);
     // Touch input: hold a GPU floor briefly so the first frames of a gesture do not wait for the
