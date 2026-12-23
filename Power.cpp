@@ -116,7 +116,7 @@
              break;
          case Mode::EXPENSIVE_RENDERING:
              // Laminar owns the leased GPU floor; no perfd 0x10A5 double-vote/baseline race.
-             LaminarController::setExpensiveRendering(enabled);
+             if (LaminarController::enabled()) LaminarController::setExpensiveRendering(enabled);
              break;
          case Mode::INTERACTIVE:
              setInteractive(enabled);
@@ -124,7 +124,7 @@
              break;
          case Mode::SUSTAINED_PERFORMANCE:
          case Mode::FIXED_PERFORMANCE:
-             power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, NULL);
+             power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, (void*)(intptr_t)enabled);
              break;
          default:
              LOG(INFO) << "Mode " << static_cast<int32_t>(type) << "Not Supported";
@@ -167,7 +167,7 @@
          // applies). The legacy perfd touch lock stays wired to
          // setMode(INTERACTION) only; adding it here would stack a
          // fixed 3000 ms CPU lock on top of this GPU floor.
-         LaminarController::interaction(durationMs);
+         if (LaminarController::enabled()) LaminarController::interaction(durationMs);
      }
      return ndk::ScopedAStatus::ok();
  }
