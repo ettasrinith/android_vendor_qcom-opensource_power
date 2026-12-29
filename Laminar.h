@@ -67,6 +67,7 @@ class LaminarController {
     int64_t mTargetNanos = 16'666'666;
     int mFloor = 0;
     int mApplied = -1;
+    bool mApplyComplete = false;
     int mQuietFrames = 0;
     int mFutileFrames = 0;
     // Highest floor of the current burst, and of the last one once the session went idle.
