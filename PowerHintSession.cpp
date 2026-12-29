@@ -184,14 +184,20 @@ bool enableAdpfDebug() {
 }
 
 bool initTopAppInfo(std::string &topAppName) {
+    // Latch unsupported top-app probing so session creation does not spam
+    // two perf IPCs per session on builds where perfd lacks the top-app hint.
+    static std::atomic<bool> sTopAppUnsupported{false};
+    if (sTopAppUnsupported.load(std::memory_order_relaxed)) return false;
     const char* tmp = send_perf_sync_request(VENDOR_FEEDBACK_TOPAPP_NAME);
     if(!tmp) {
+        sTopAppUnsupported.store(true, std::memory_order_relaxed);
         return false;
     }
     topAppName = tmp;
     free((char*)tmp);
 
     if(send_perf_hint(VENDOR_HINT_PICARD_TOP_APP, topAppName.c_str(), 0, 0) == -1) {
+        sTopAppUnsupported.store(true, std::memory_order_relaxed);
         return false;
     }
     return send_perf_get_feedback(VENDOR_FEEDBACK_WORKLOAD_TYPE, topAppName.c_str()) == GAME_WORKLOAD_TYPE;

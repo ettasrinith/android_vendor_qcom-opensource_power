@@ -73,7 +73,7 @@ constexpr int kExpensiveRenderingLeaseMs = 100;
 constexpr auto kExpensiveStreamGap = std::chrono::milliseconds(50);
 // Input events renew the touch vote about every 100 ms while a finger is down
 constexpr int kInteractionGpuLeaseMs = 150;
-constexpr int kInteractionGpuLeaseMaxMs = 5000; // clamp: a malformed framework duration must not lease the GPU floor indefinitely
+constexpr int kInteractionGpuLeaseMaxMs = 1000; // clamp: a malformed framework duration must not lease the GPU floor indefinitely
 
 // Discover supported levels once; only floor transitions write sysfs afterward.
 const std::vector<int64_t>& gpuStepsHz() {
@@ -115,6 +115,24 @@ const std::vector<int64_t>& gpuStepsHz() {
     return steps;
 }
 
+// Blurred frames vote for the share of the maximum GPU clock in this
+// property, or the lowest step without it (matches upstream Rust Laminar).
+int expensiveRenderingStep() {
+    static const int step = [] {
+        const int percent = android::base::GetIntProperty(
+                "ro.vendor.power.laminar.blur_gpu_percent", 0);
+        if (percent < 1 || percent > 100) return 1;
+        const auto& steps = gpuStepsHz();
+        if (steps.size() <= 1) return 1;
+        const int64_t target = (steps.back() * percent + 99) / 100;
+        for (size_t i = 1; i < steps.size(); ++i) {
+            if (steps[i] >= target) return static_cast<int>(i);
+        }
+        return 1;
+    }();
+    return step;
+}
+
 constexpr uint64_t kKeepAll = 0x18;
 constexpr uint64_t kUtilClampMin = 0x20;
 
@@ -131,13 +149,22 @@ struct SchedAttr {
     uint32_t sched_util_max;
 };
 
-bool setUtilMin(int32_t tid, int value) {
+// 0 = applied, 1 = thread gone (ESRCH), -1 = failed.
+int setUtilMin(int32_t tid, int value) {
     SchedAttr attr = {};
     attr.size = sizeof(attr);
     attr.sched_flags = kKeepAll | kUtilClampMin;
     attr.sched_util_min = static_cast<uint32_t>(value);
     attr.sched_util_max = kMaxFloor;
-    return syscall(__NR_sched_setattr, tid, &attr, 0) == 0;
+    // sched_setattr can transiently return EINVAL while a thread migrates
+    // between SCHED_FIFO and SCHED_NORMAL; retry a few times before failing.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (syscall(__NR_sched_setattr, tid, &attr, 0) == 0) return 0;
+        if (errno == ESRCH) return 1;
+        if (errno != EINVAL && errno != EAGAIN && errno != EINTR && errno != EBUSY) return -1;
+        if (attempt < 2) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return -1;
 }
 
 std::mutex gIdleLock;
@@ -157,6 +184,48 @@ std::once_flag gGpuThreadOnce;
 int gGpuApplied = 0;
 std::string gGpuBaseline;
 bool gGpuWriteFailed = false;
+int64_t gGpuLastWritten = -1;
+
+// Per-thread uclamp.min ownership: the kernel floor for a thread is the
+// highest vote among its owners, so one session releasing cannot clobber
+// another session's floor on a shared thread.
+struct TidFloorState {
+    int applied = -1;
+    std::unordered_map<const LaminarController*, int> desired;
+};
+std::mutex gTidFloorLock;
+std::unordered_map<int32_t, TidFloorState> gTidFloors;
+
+// Caller holds gTidFloorLock.
+int effectiveTidFloorLocked(const TidFloorState& state) {
+    int result = 0;
+    for (const auto& [_, value] : state.desired) result = std::max(result, value);
+    return result;
+}
+
+// Sets this owner's vote for tid and applies the effective floor.
+// Returns true when the effective value is in place (or the thread is gone).
+bool applyTidFloor(const LaminarController* owner, int32_t tid, int desiredValue) {
+    std::lock_guard<std::mutex> lock(gTidFloorLock);
+    auto& state = gTidFloors[tid];
+    if (desiredValue > 0) {
+        state.desired[owner] = desiredValue;
+    } else {
+        state.desired.erase(owner);
+    }
+    const int effective = effectiveTidFloorLocked(state);
+    if (effective == state.applied) return true;
+    const int rc = setUtilMin(tid, effective);
+    if (rc == 0) {
+        state.applied = effective;
+        return true;
+    }
+    if (rc == 1) {
+        gTidFloors.erase(tid);
+        return true;
+    }
+    return false;
+}
 
 // Caller holds gGpuLock. Preserve the pre-existing floor when our last vote ends.
 void applyGpuVoteLocked() {
@@ -173,14 +242,31 @@ void applyGpuVoteLocked() {
         return;
     }
     // Do not lower a higher floor that another owner had already requested.
-    const std::string value = top == 0 ? gGpuBaseline : std::to_string(std::max<int64_t>(
-            gpuStepsHz()[top], std::strtoll(gGpuBaseline.c_str(), nullptr, 10)));
-    if (!android::base::WriteStringToFile(value, kGpuMinFreqPath)) {
+    const int64_t wantHz = std::max<int64_t>(
+            top == 0 ? 0 : gpuStepsHz()[top], std::strtoll(gGpuBaseline.c_str(), nullptr, 10));
+    // If an external owner raised the floor above what we last wrote, adopt
+    // its value as the baseline instead of clobbering it with our next write.
+    if (gGpuLastWritten >= 0) {
+        std::string current;
+        if (android::base::ReadFileToString(kGpuMinFreqPath, &current)) {
+            const int64_t currentHz = std::strtoll(current.c_str(), nullptr, 10);
+            if (currentHz > gGpuLastWritten && currentHz > wantHz) {
+                gGpuBaseline = std::to_string(currentHz);
+                gGpuLastWritten = currentHz;
+                gGpuApplied = top;
+                if (top == 0) gGpuBaseline.clear();
+                gGpuWriteFailed = false;
+                return;
+            }
+        }
+    }
+    if (!android::base::WriteStringToFile(std::to_string(wantHz), kGpuMinFreqPath)) {
         if (!gGpuWriteFailed) PLOG(WARNING) << "Cannot write GPU minimum frequency";
         gGpuWriteFailed = true;
         return;
     }
     gGpuWriteFailed = false;
+    gGpuLastWritten = wantHz;
     gGpuApplied = top;
     if (top == 0) gGpuBaseline.clear();
 }
@@ -287,6 +373,7 @@ void LaminarController::setThreads(const std::vector<int32_t>& threads) {
     applyLocked(0);
     mThreads = threads;
     mApplied = -1;
+    mApplyComplete = false;
     applyLocked(std::max(floor, 0));
 }
 
@@ -301,7 +388,7 @@ void LaminarController::report(int64_t actualNanos, int64_t cpuNanos, int64_t gp
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         const int64_t last = gLastExpensiveFrameNs.exchange(now);
         if (now - last < std::chrono::nanoseconds(kExpensiveStreamGap).count()) {
-            setGpuVote(&gExpensiveRenderingOwner, 1, kExpensiveRenderingLeaseMs);
+            setGpuVote(&gExpensiveRenderingOwner, expensiveRenderingStep(), kExpensiveRenderingLeaseMs);
         }
     }
     {
@@ -529,23 +616,23 @@ void LaminarController::reset() {
 }
 
 void LaminarController::applyLocked(int value) {
-    if (mApplied >= 0 && std::abs(value - mApplied) < kApplyThreshold && value != 0) return;
-    if (value == mApplied) return;
-    bool appliedAny = false;
-    bool liveFailed = false;
+    // Skip only when the last value was fully applied to every live thread;
+    // a partial failure must retry on the next report even at the same floor.
+    if (mApplyComplete && value != 0 && std::abs(value - mApplied) < kApplyThreshold) return;
+    if (value == mApplied && mApplyComplete) return;
+    bool allApplied = true;
     for (int32_t tid : mThreads) {
         if (tid <= 0) continue;
-        if (setUtilMin(tid, value)) {
-            appliedAny = true;
+        if (applyTidFloor(this, tid, value)) {
             mSetattrWarned = false;
-        } else if (errno != ESRCH) {
-            liveFailed = true;
+        } else {
+            allApplied = false;
             if (!mSetattrWarned) {
                 PLOG(WARNING) << "sched_setattr uclamp.min " << value << " on " << tid;
                 mSetattrWarned = true;
             }
         }
     }
-    // Do not mark mApplied if every live thread failed (e.g. EPERM) so retries stay enabled.
-    if (appliedAny || !liveFailed) mApplied = value;
+    if (allApplied) mApplied = value;
+    mApplyComplete = allApplied;
 }
