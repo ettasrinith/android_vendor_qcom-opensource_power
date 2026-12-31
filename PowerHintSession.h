@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <set>
 #include <mutex>
+#include "Laminar.h"
 
 #include <aidl/android/hardware/power/WorkDuration.h>
 #include <aidl/android/hardware/power/SessionHint.h>
@@ -67,6 +68,7 @@ private:
     int mConsecutiveDownCount;
     int mTLBHandle;
     int mTLBoostSum;
+    std::unique_ptr<LaminarController> mLaminar;
 
     // TODO: get info from Qape and WLC
     std::string mTopAppName;

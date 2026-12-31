@@ -104,6 +104,7 @@ bool PowerHintSessionImpl::taskLoadBoost(int loadType) {
         }
         mTLBHandle = -1;
         mTLBoostSum = 0;
+    if (LaminarController::enabled()) mLaminar = std::make_unique<LaminarController>(threadIds);
         return true;
     }
 
@@ -308,6 +309,7 @@ double PowerHintSessionImpl::nextSupportedFPS(double fps) {
 }
 
 ndk::ScopedAStatus PowerHintSessionImpl::updateTargetWorkDuration(int64_t in_targetDurationNanos){
+    if(mLaminar && in_targetDurationNanos > 0) mLaminar->setTarget(in_targetDurationNanos);
     // TODO: top app is game check
     LOG(INFO) << "PowerHintSessionImpl::updateTargetWorkDuration: " << in_targetDurationNanos;
     if (in_targetDurationNanos <= 0) {
@@ -325,6 +327,19 @@ ndk::ScopedAStatus PowerHintSessionImpl::updateTargetWorkDuration(int64_t in_tar
 }
 
 ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(const std::vector<::aidl::android::hardware::power::WorkDuration>& in_durations){
+    if (!isSessionActive(this)) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+    if(mLaminar && !in_durations.empty()) {
+        const auto* longest = &in_durations[0];
+        for(const auto& duration : in_durations) {
+            if (duration.durationNanos > longest->durationNanos) {
+                longest = &duration;
+            }
+        }
+        mLaminar->report(longest->durationNanos, longest->cpuDurationNanos, longest->gpuDurationNanos);
+        return ndk::ScopedAStatus::ok();
+    }
     // TODO: top app is game check
     LOG(INFO) << "PowerHintSessionImpl::reportActualWorkDuration: ";
     int64_t targetWorkDurationNanos = mTargetWorkDurationNanos;
@@ -355,7 +370,11 @@ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(const std::vec
 ndk::ScopedAStatus PowerHintSessionImpl::pause(){
     LOG(INFO) << "PowerHintSessionImpl::pause ";
     if (isSessionAlive(this)) {
-        sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+        if(mLaminar) {
+            mLaminar->reset();
+        } else {
+            sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+        }
         setSessionActivity(this, false);
     }
     return ndk::ScopedAStatus::ok();
@@ -371,7 +390,11 @@ ndk::ScopedAStatus PowerHintSessionImpl::resume(){
 ndk::ScopedAStatus PowerHintSessionImpl::close(){
     LOG(INFO) << "PowerHintSessionImpl::close ";
     if (isSessionAlive(this)) {
-        sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+        if(mLaminar) {
+            mLaminar->reset();
+        } else {
+            sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+        }
         taskLoadBoost(LOAD_RESET);
         releaseLowCpuUtil();
         releaseThreadPipeline();

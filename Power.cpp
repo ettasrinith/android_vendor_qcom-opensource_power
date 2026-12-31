@@ -49,6 +49,7 @@ static const char *pkg = "QTI PowerHAL";
 #include "Power.h"
 
 #include "PowerHintSession.h"
+#include "Laminar.h"
 #include <fmq/AidlMessageQueue.h>
 #include <fmq/EventFlag.h>
 
@@ -118,6 +119,7 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
             break;
         case Mode::EXPENSIVE_RENDERING:
             set_expensive_rendering(enabled);
+            LaminarController::setExpensiveRendering(enabled);
             break;
         case Mode::INTERACTIVE:
             setInteractive(enabled);
@@ -145,11 +147,8 @@ ndk::ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
 
     switch(type){
         case Mode::EXPENSIVE_RENDERING:
-            if (is_expensive_rendering_supported()) {
-                *_aidl_return = true;
-            } else {
-                *_aidl_return = false;
-            }
+            // Always advertise support; surfaceflinger only sends the hint when we do.
+            *_aidl_return = true;
             break;
         case Mode::INTERACTIVE:
         case Mode::SUSTAINED_PERFORMANCE:
