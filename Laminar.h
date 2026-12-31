@@ -10,6 +10,8 @@
 #include <mutex>
 #include <vector>
 
+#include <aidl/android/hardware/power/SessionTag.h>
+
 /**
  * Keeps a hint session's threads on time by raising their scheduler utilization floor
  * (uclamp.min) when frames run over the target and lowering it again when they have room. Sessions
@@ -17,7 +19,10 @@
  */
 class LaminarController {
   public:
-    explicit LaminarController(const std::vector<int32_t>& threads);
+    explicit LaminarController(
+            const std::vector<int32_t>& threads,
+            aidl::android::hardware::power::SessionTag tag =
+                    aidl::android::hardware::power::SessionTag::OTHER);
     ~LaminarController();
 
     static bool enabled();
@@ -28,18 +33,27 @@ class LaminarController {
     // cpuNanos and gpuNanos are the split of actualNanos when the session reports it, else 0.
     void report(int64_t actualNanos, int64_t cpuNanos = 0, int64_t gpuNanos = 0);
     void loadUp();
+    void loadDown();
     void loadSpike();
-    // CPU_LOAD_RESET: the coming work is unknown, start from a baseline floor.
+    // CPU_LOAD_RESET / CPU_LOAD_RESUME: the coming work is unknown, start from a baseline floor.
     void rebaseline();
+    void gpuLoadUp();
+    void gpuLoadDown();
+    void gpuReset();
+    void gpuSpike();
+    void setPowerEfficiency(bool enabled);
+    void setGraphicsPipeline(bool enabled);
     void reset();
 
   private:
+    int effectiveCeilingLocked() const;
     void applyLocked(int value);
     void armIdle();
     void resetIfIdle();
 
     friend void laminarIdleLoop();
 
+    const aidl::android::hardware::power::SessionTag mTag;
     std::mutex mLock;
     std::vector<int32_t> mThreads;
     int64_t mTargetNanos = 16'666'666;
@@ -53,5 +67,8 @@ class LaminarController {
     // This session's step on the shared GPU frequency floor.
     int mGpuLevel = 0;
     int mGpuQuietFrames = 0;
+    bool mPowerEfficiency = false;
+    bool mGraphicsPipeline = false;
+    bool mSetattrWarned = false;
     std::chrono::steady_clock::time_point mLastBurstEnd;
 };

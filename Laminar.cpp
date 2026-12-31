@@ -24,12 +24,15 @@
 
 #include <android-base/file.h>
 #include <android-base/logging.h>
+#include <android-base/properties.h>
 
 
 namespace {
 
 constexpr int kMaxFloor = 1024;
 constexpr int kCeiling = 448;
+constexpr int kPowerEfficiencyCeiling = 96;
+constexpr int kPipelineFloor = 256;
 constexpr int kFutileFrames = 8;
 // A frame over target raises the floor by this much of the full range per unit of overrun.
 constexpr double kRaiseGain = 1.5;
@@ -41,6 +44,7 @@ constexpr int kQuietFramesBeforeLowering = 2;
 constexpr int kMinStep = 24;
 constexpr int kApplyThreshold = 16;
 constexpr int kLoadUpFloor = 384;
+constexpr int kLoadDownStep = 64;
 // A session that stops reporting frames is idle; its floor drops back after this long.
 constexpr auto kIdleReset = std::chrono::milliseconds(150);
 // Floor for the first frames after CPU_LOAD_RESET, which HWUI sends when it starts drawing again
@@ -236,18 +240,27 @@ void laminarIdleLoop() {
     }
 }
 
-LaminarController::LaminarController(const std::vector<int32_t>& threads) : mThreads(threads) {}
+LaminarController::LaminarController(const std::vector<int32_t>& threads,
+                                     aidl::android::hardware::power::SessionTag tag)
+    : mTag(tag), mThreads(threads) {}
 
 LaminarController::~LaminarController() {
     {
         std::lock_guard<std::mutex> lock(gIdleLock);
         gIdleDeadlines.erase(this);
     }
+    if (mTag == aidl::android::hardware::power::SessionTag::SURFACEFLINGER) {
+        setExpensiveRendering(false);
+    }
     reset();
 }
 
 bool LaminarController::enabled() {
-    return true;
+    return android::base::GetBoolProperty("vendor.power.laminar.enabled", true);
+}
+
+int LaminarController::effectiveCeilingLocked() const {
+    return mPowerEfficiency ? kPowerEfficiencyCeiling : kCeiling;
 }
 
 // Sent just before SurfaceFlinger composes blur or a color conversion on the GPU
@@ -271,40 +284,45 @@ void LaminarController::setTarget(int64_t targetNanos) {
 }
 
 void LaminarController::report(int64_t actualNanos, int64_t cpuNanos, int64_t gpuNanos) {
-    if (gExpensiveRendering) {
+    if (mTag == aidl::android::hardware::power::SessionTag::SURFACEFLINGER && gExpensiveRendering) {
         setGpuVote(&gExpensiveRenderingOwner, 1, kExpensiveRenderingLeaseMs);
     }
     {
         std::lock_guard<std::mutex> lock(mLock);
+        const int ceiling = effectiveCeilingLocked();
+        const int minActiveFloor = (mGraphicsPipeline && !mPowerEfficiency)
+                ? std::min(kPipelineFloor, ceiling)
+                : 0;
         // The utilization floor only helps the CPU part of the work. When the session reports the
         // split, GPU bound frames must not raise it.
         const int64_t cpuWork = cpuNanos > 0 ? cpuNanos : actualNanos;
         double ratio = static_cast<double>(cpuWork) / static_cast<double>(mTargetNanos);
         if (ratio > 1.0) {
             mQuietFrames = 0;
-            if (mFloor >= kCeiling && ++mFutileFrames >= kFutileFrames) {
-                mFloor = kCeiling / 2;
+            if (mFloor >= ceiling && ++mFutileFrames >= kFutileFrames) {
+                mFloor = std::max(minActiveFloor, ceiling / 2);
                 mFutileFrames = 0;
             } else {
                 int step = std::max(kMinStep,
                                     static_cast<int>(kRaiseGain * (ratio - 1.0) * kMaxFloor));
-                mFloor = std::min(kCeiling, mFloor + step);
+                mFloor = std::min(ceiling, mFloor + step);
             }
         } else if (ratio < kRoomRatio) {
             mFutileFrames = 0;
             if (++mQuietFrames >= kQuietFramesBeforeLowering) {
                 int step = std::max(kMinStep / 2,
                                     static_cast<int>(kLowerGain * (kRoomRatio - ratio) * kMaxFloor));
-                mFloor = std::max(0, mFloor - step);
+                mFloor = std::max(minActiveFloor, mFloor - step);
             }
         } else {
             mQuietFrames = 0;
             mFutileFrames = 0;
         }
+        mFloor = std::clamp(mFloor, minActiveFloor, ceiling);
         mBurstPeak = std::max(mBurstPeak, mFloor);
         applyLocked(mFloor);
 
-        if (gpuNanos > 0) {
+        if (gpuNanos > 0 && !mPowerEfficiency) {
             const double gpuRatio =
                     static_cast<double>(gpuNanos) / static_cast<double>(mTargetNanos);
             const double actualRatio =
@@ -332,16 +350,32 @@ void LaminarController::report(int64_t actualNanos, int64_t cpuNanos, int64_t gp
 void LaminarController::loadUp() {
     {
         std::lock_guard<std::mutex> lock(mLock);
-        mFloor = std::max(mFloor, std::min(kLoadUpFloor, kCeiling));
+        mFloor = std::max(mFloor, std::min(kLoadUpFloor, effectiveCeilingLocked()));
         applyLocked(mFloor);
     }
     armIdle();
 }
 
+void LaminarController::loadDown() {
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lock(mLock);
+        const int minActiveFloor = (mGraphicsPipeline && !mPowerEfficiency)
+                ? std::min(kPipelineFloor, effectiveCeilingLocked())
+                : 0;
+        mFloor = std::max(minActiveFloor, mFloor - kLoadDownStep);
+        mQuietFrames = 0;
+        mFutileFrames = 0;
+        applyLocked(mFloor);
+        active = mFloor > 0 || mGpuLevel > 0;
+    }
+    if (active) armIdle();
+}
+
 void LaminarController::loadSpike() {
     {
         std::lock_guard<std::mutex> lock(mLock);
-        mFloor = kCeiling;
+        mFloor = effectiveCeilingLocked();
         applyLocked(mFloor);
     }
     armIdle();
@@ -350,17 +384,92 @@ void LaminarController::loadSpike() {
 void LaminarController::rebaseline() {
     {
         std::lock_guard<std::mutex> lock(mLock);
-        int floor = kResetFloor;
+        int floor = mGraphicsPipeline ? std::max(kResetFloor, kPipelineFloor) : kResetFloor;
         if (std::chrono::steady_clock::now() - mLastBurstEnd < kBurstMemory) {
             floor = std::max(floor, mLastBurstPeak * 3 / 4);
         }
-        mFloor = std::min(kCeiling, floor);
+        mFloor = std::min(effectiveCeilingLocked(), floor);
         mFutileFrames = 0;
         mQuietFrames = 0;
         mBurstPeak = mFloor;
         applyLocked(mFloor);
     }
     armIdle();
+}
+
+void LaminarController::gpuLoadUp() {
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mPowerEfficiency) return;
+        const int maxLevel = static_cast<int>(gpuStepsHz().size()) - 1;
+        mGpuLevel = std::min(maxLevel, mGpuLevel + 1);
+        mGpuQuietFrames = 0;
+        setGpuVote(this, mGpuLevel);
+        active = mGpuLevel > 0 || mFloor > 0;
+    }
+    if (active) armIdle();
+}
+
+void LaminarController::gpuLoadDown() {
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lock(mLock);
+        mGpuLevel = std::max(0, mGpuLevel - 1);
+        mGpuQuietFrames = 0;
+        setGpuVote(this, mGpuLevel);
+        active = mGpuLevel > 0 || mFloor > 0;
+    }
+    if (active) armIdle();
+}
+
+void LaminarController::gpuReset() {
+    std::lock_guard<std::mutex> lock(mLock);
+    mGpuLevel = 0;
+    mGpuQuietFrames = 0;
+    setGpuVote(this, 0);
+}
+
+void LaminarController::gpuSpike() {
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mPowerEfficiency) return;
+        const int maxLevel = static_cast<int>(gpuStepsHz().size()) - 1;
+        mGpuLevel = std::max(0, maxLevel);
+        mGpuQuietFrames = 0;
+        setGpuVote(this, mGpuLevel);
+        active = mGpuLevel > 0 || mFloor > 0;
+    }
+    if (active) armIdle();
+}
+
+void LaminarController::setPowerEfficiency(bool enabled) {
+    std::lock_guard<std::mutex> lock(mLock);
+    mPowerEfficiency = enabled;
+    if (enabled) {
+        mFloor = std::min(mFloor, kPowerEfficiencyCeiling);
+        applyLocked(mFloor);
+        if (mGpuLevel > 0) {
+            mGpuLevel = 0;
+            mGpuQuietFrames = 0;
+            setGpuVote(this, 0);
+        }
+    }
+}
+
+void LaminarController::setGraphicsPipeline(bool enabled) {
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lock(mLock);
+        mGraphicsPipeline = enabled;
+        if (enabled && !mPowerEfficiency) {
+            mFloor = std::min(effectiveCeilingLocked(), std::max(mFloor, kPipelineFloor));
+            applyLocked(mFloor);
+            active = mFloor > 0;
+        }
+    }
+    if (active) armIdle();
 }
 
 void LaminarController::armIdle() {
@@ -384,6 +493,9 @@ void LaminarController::resetIfIdle() {
 }
 
 void LaminarController::reset() {
+    if (mTag == aidl::android::hardware::power::SessionTag::SURFACEFLINGER) {
+        setExpensiveRendering(false);
+    }
     std::lock_guard<std::mutex> lock(mLock);
     mFloor = 0;
     mQuietFrames = 0;
@@ -402,9 +514,13 @@ void LaminarController::applyLocked(int value) {
         if (tid <= 0) continue;
         if (setUtilMin(tid, value)) {
             appliedAny = true;
+            mSetattrWarned = false;
         } else if (errno != ESRCH) {
             liveFailed = true;
-            PLOG(WARNING) << "sched_setattr uclamp.min " << value << " on " << tid;
+            if (!mSetattrWarned) {
+                PLOG(WARNING) << "sched_setattr uclamp.min " << value << " on " << tid;
+                mSetattrWarned = true;
+            }
         }
     }
     // Do not mark mApplied if every live thread failed (e.g. EPERM) so retries stay enabled.

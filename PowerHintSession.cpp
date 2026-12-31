@@ -104,7 +104,6 @@ bool PowerHintSessionImpl::taskLoadBoost(int loadType) {
         }
         mTLBHandle = -1;
         mTLBoostSum = 0;
-    if (LaminarController::enabled()) mLaminar = std::make_unique<LaminarController>(threadIds);
         return true;
     }
 
@@ -181,7 +180,7 @@ std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintS
 }
 
 int64_t getSessionPreferredRate(){
-    return 16666666L;
+    return 8333333L;
 }
 
 void setSessionActivity(PowerHintSessionImpl* session, bool flag) {
@@ -221,9 +220,11 @@ void PowerHintSessionImpl::getPerfProperties() {
     dlclose(perfClientLibHandle);
 }
 
-PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos){
+PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos, aidl::android::hardware::power::SessionTag tag){
+    static std::atomic<int64_t> sNextSessionId{1};
     mUid = uid;
     mTgid = tgid;
+    mSessionId = sNextSessionId.fetch_add(1, std::memory_order_relaxed);
     mHandle = -1;
     mBoostSum = 0;
     mLastAction = -1;
@@ -242,6 +243,9 @@ PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid, const std:
     mConsecutiveDownCount = 0;
     mTLBHandle = -1;
     mTLBoostSum = 0;
+    if (LaminarController::enabled()) {
+        mLaminar = std::make_unique<LaminarController>(threadIds, tag);
+    }
     mIsTopAppGame = false;
     updateTargetWorkDuration(durationNanos); // mTargetWorkDurationNanos, mThresholdNanos
     setSessionActivity(this, true);
@@ -309,7 +313,10 @@ double PowerHintSessionImpl::nextSupportedFPS(double fps) {
 }
 
 ndk::ScopedAStatus PowerHintSessionImpl::updateTargetWorkDuration(int64_t in_targetDurationNanos){
-    if(mLaminar && in_targetDurationNanos > 0) mLaminar->setTarget(in_targetDurationNanos);
+    if(mLaminar) {
+        if(in_targetDurationNanos > 0) mLaminar->setTarget(in_targetDurationNanos);
+        return ndk::ScopedAStatus::ok();
+    }
     // TODO: top app is game check
     LOG(INFO) << "PowerHintSessionImpl::updateTargetWorkDuration: " << in_targetDurationNanos;
     if (in_targetDurationNanos <= 0) {
@@ -330,14 +337,17 @@ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(const std::vec
     if (!isSessionActive(this)) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
-    if(mLaminar && !in_durations.empty()) {
-        const auto* longest = &in_durations[0];
-        for(const auto& duration : in_durations) {
-            if (duration.durationNanos > longest->durationNanos) {
-                longest = &duration;
+    if(mLaminar) {
+        if(!in_durations.empty()) {
+            const auto* longest = &in_durations[0];
+            for(const auto& duration : in_durations) {
+                if (duration.durationNanos > longest->durationNanos) {
+                    longest = &duration;
+                }
             }
+            if(mDebug) LOG(INFO) << "PowerHintSessionImpl::reportActualWorkDuration: laminar actual = " << longest->durationNanos << " ns, cpu = " << longest->cpuDurationNanos << " ns, gpu = " << longest->gpuDurationNanos << " ns";
+            mLaminar->report(longest->durationNanos, longest->cpuDurationNanos, longest->gpuDurationNanos);
         }
-        mLaminar->report(longest->durationNanos, longest->cpuDurationNanos, longest->gpuDurationNanos);
         return ndk::ScopedAStatus::ok();
     }
     // TODO: top app is game check
@@ -408,6 +418,46 @@ ndk::ScopedAStatus PowerHintSessionImpl::close(){
 }
 ndk::ScopedAStatus PowerHintSessionImpl::sendHint(aidl::android::hardware::power::SessionHint hint){
     LOG(INFO) << "PowerHintSessionImpl::sendHint ";
+    using ::aidl::android::hardware::power::SessionHint;
+    if(mLaminar) {
+        // CPU_LOAD_RESET / CPU_LOAD_RESUME wake an alive inactive session.
+        if((hint == SessionHint::CPU_LOAD_RESET || hint == SessionHint::CPU_LOAD_RESUME) &&
+                isSessionAlive(this) && !isSessionActive(this)) {
+            setSessionActivity(this, true);
+        }
+        if(isSessionActive(this)) {
+            switch(hint) {
+                case SessionHint::CPU_LOAD_UP:
+                    mLaminar->loadUp();
+                    break;
+                case SessionHint::CPU_LOAD_DOWN:
+                    mLaminar->loadDown();
+                    break;
+                case SessionHint::CPU_LOAD_SPIKE:
+                    mLaminar->loadSpike();
+                    break;
+                case SessionHint::CPU_LOAD_RESET:
+                case SessionHint::CPU_LOAD_RESUME:
+                    mLaminar->rebaseline();
+                    break;
+                case SessionHint::GPU_LOAD_UP:
+                    mLaminar->gpuLoadUp();
+                    break;
+                case SessionHint::GPU_LOAD_DOWN:
+                    mLaminar->gpuLoadDown();
+                    break;
+                case SessionHint::GPU_LOAD_RESET:
+                    mLaminar->gpuReset();
+                    break;
+                case SessionHint::GPU_LOAD_SPIKE:
+                    mLaminar->gpuSpike();
+                    break;
+                default:
+                    break;
+            }
+        }
+        return ndk::ScopedAStatus::ok();
+    }
     if (!isSessionActive(this))
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     switch (hint)
@@ -451,6 +501,22 @@ ndk::ScopedAStatus PowerHintSessionImpl::setThreads(const std::vector<int32_t>& 
 }
 
 ndk::ScopedAStatus PowerHintSessionImpl::setMode(aidl::android::hardware::power::SessionMode mode, bool enabled) {
+    using ::aidl::android::hardware::power::SessionMode;
+    if (mLaminar) {
+        switch (mode) {
+            case SessionMode::POWER_EFFICIENCY:
+                mPowerEfficiencyMode = enabled;
+                mLaminar->setPowerEfficiency(enabled);
+                break;
+            case SessionMode::GRAPHICS_PIPELINE:
+                mGraphicsPipelineMode = enabled;
+                mLaminar->setGraphicsPipeline(enabled);
+                break;
+            default:
+                break;
+        }
+        return ndk::ScopedAStatus::ok();
+    }
     // TODO: top app is game check
     switch (mode) {
         case aidl::android::hardware::power::SessionMode::POWER_EFFICIENCY:

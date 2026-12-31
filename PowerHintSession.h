@@ -6,6 +6,7 @@
 #ifndef __POWERHINTSESSION__
 #define __POWERHINTSESSION__
 
+#include <atomic>
 #include <unordered_map>
 #include <set>
 #include <mutex>
@@ -14,6 +15,7 @@
 #include <aidl/android/hardware/power/WorkDuration.h>
 #include <aidl/android/hardware/power/SessionHint.h>
 #include <aidl/android/hardware/power/SessionMode.h>
+#include <aidl/android/hardware/power/SessionTag.h>
 #include <aidl/android/hardware/power/BnPowerHintSession.h>
 enum LOAD_TYPE {
     LOAD_UP,
@@ -22,7 +24,7 @@ enum LOAD_TYPE {
     LOAD_RESUME
 };
 
-std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos);
+std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos, aidl::android::hardware::power::SessionTag tag = aidl::android::hardware::power::SessionTag::OTHER);
 int64_t getSessionPreferredRate();
 
 class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintSession{
@@ -35,7 +37,7 @@ public:
     ndk::ScopedAStatus close() override;
     ndk::ScopedAStatus sendHint(aidl::android::hardware::power::SessionHint hint) override;
     ndk::ScopedAStatus setThreads(const std::vector<int32_t>& threadIds) override;
-     explicit PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos);
+     explicit PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos, aidl::android::hardware::power::SessionTag tag = aidl::android::hardware::power::SessionTag::OTHER);
     ~PowerHintSessionImpl();
      ndk::ScopedAStatus setMode(aidl::android::hardware::power::SessionMode mode, bool enabled) override;
     ndk::ScopedAStatus getSessionConfig(aidl::android::hardware::power::SessionConfig* _aidl_return) override;
@@ -51,6 +53,7 @@ public:
 private:
     int32_t mUid;
     int32_t mTgid;
+    int64_t mSessionId;
     int mHandle;
     int mBoostSum;
     int mLastAction;
