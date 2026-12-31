@@ -168,7 +168,6 @@ ndk::ScopedAStatus Power::isBoostSupported(Boost type, bool* _aidl_return) {
 }
 
 ndk::ScopedAStatus Power::getCpuHeadroom(const CpuHeadroomParams& cpuHeadroomParams, CpuHeadroomResult* cpuHeadroomResult) {
-    LOG(INFO) << "Power getCpuHeadroom";
     int durationMillis = cpuHeadroomParams.calculationWindowMillis;
     if (durationMillis > CPU_MAX_DURATION_MS) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
@@ -180,7 +179,9 @@ ndk::ScopedAStatus Power::getCpuHeadroom(const CpuHeadroomParams& cpuHeadroomPar
     int args[] = { CPU_HEADROOM_TOTAL, durationMillis / 1000 };
     int headroom = send_perf_get_feedback_extn(VENDOR_FEEDBACK_CPU_HEADROOM, pkg, 2, args);
     if (headroom < 0) {
-        LOG(ERROR) << "Failed to get CPU headroom";
+        static bool sCpuLogged = false;
+        if (!sCpuLogged) LOG(ERROR) << "Failed to get CPU headroom";
+        sCpuLogged = true;
         return ndk::ScopedAStatus::ok();
     }
     cpuHeadroomResult->set<CpuHeadroomResult::Tag::globalHeadroom>(static_cast<float>(headroom));
@@ -188,7 +189,6 @@ ndk::ScopedAStatus Power::getCpuHeadroom(const CpuHeadroomParams& cpuHeadroomPar
 }
 
 ndk::ScopedAStatus Power::getGpuHeadroom(const GpuHeadroomParams& gpuHeadroomParams, GpuHeadroomResult* gpuHeadroomResult) {
-    LOG(INFO) << "Power getGpuHeadroom";
     int calculationType = -1;
     if (gpuHeadroomParams.calculationType == GpuHeadroomParams::CalculationType::MIN) {
         calculationType = GPU_HEADROOM_MIN;
@@ -208,7 +208,9 @@ ndk::ScopedAStatus Power::getGpuHeadroom(const GpuHeadroomParams& gpuHeadroomPar
     int args[] = { calculationType, durationMillis / 1000 };
     int headroom = send_perf_get_feedback_extn(VENDOR_FEEDBACK_GPU_HEADROOM, pkg, 2, args);
     if (headroom < 0) {
-       LOG(ERROR) << "Failed to get GPU headroom";
+       static bool sGpuLogged = false;
+        if (!sGpuLogged) LOG(ERROR) << "Failed to get GPU headroom";
+        sGpuLogged = true;
        return ndk::ScopedAStatus::ok();
     }
     gpuHeadroomResult->set<GpuHeadroomResult::Tag::globalHeadroom>(static_cast<float>(headroom));
