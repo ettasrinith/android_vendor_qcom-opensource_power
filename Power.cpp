@@ -119,8 +119,11 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
             power_hint(POWER_HINT_INTERACTION, NULL);
             break;
         case Mode::SUSTAINED_PERFORMANCE:
-        case Mode::FIXED_PERFORMANCE:
             power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, (void*)(intptr_t)enabled);
+            break;
+        case Mode::FIXED_PERFORMANCE:
+            // Not supported: FIXED has a separate calibrated-bounds contract and must not share the sustained hint. Unadvertised in isModeSupported/supportInfo.
+            LOG(INFO) << "Mode FIXED_PERFORMANCE Not Supported";
             break;
         default:
             LOG(INFO) << "Mode " << static_cast<int32_t>(type) << "Not Supported";
@@ -145,8 +148,11 @@ ndk::ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
             break;
         case Mode::INTERACTIVE:
         case Mode::SUSTAINED_PERFORMANCE:
-        case Mode::FIXED_PERFORMANCE:
             *_aidl_return = true;
+            break;
+        case Mode::FIXED_PERFORMANCE:
+            // Unadvertised until separate calibrated bounds exist; do not route to the sustained hint.
+            *_aidl_return = false;
             break;
         default:
             *_aidl_return = false;
@@ -284,7 +290,7 @@ ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
     static SupportInfo supportInfo = {
                                     .usesSessions = true,
                                     .boosts = 0b1, // INTERACTION
-                                    .modes = 0b10001100,
+                                    .modes = 0b11001000, // INTERACTIVE+SUSTAINED+EXPENSIVE_RENDERING; FIXED_PERFORMANCE bit cleared (unadvertised)
                                     .sessionHints = 0b1111101111,
                                     .sessionModes = 0b0011,
                                     .sessionTags = 0b001111,
