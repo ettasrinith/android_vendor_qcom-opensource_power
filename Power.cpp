@@ -156,14 +156,19 @@ ndk::ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
 }
 
 ndk::ScopedAStatus Power::setBoost(Boost type, int32_t durationMs) {
-    LOG(INFO) << "Power setBoost: " << static_cast<int32_t>(type)
-                << ", duration: " << durationMs;
+    (void)durationMs;
+    if (type == Boost::INTERACTION) {
+        // Touch boost via the legacy perfd path (same handling as
+        // setMode(INTERACTIVE)); legacy interaction() applies its
+        // own default duration.
+        power_hint(POWER_HINT_INTERACTION, NULL);
+    }
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Power::isBoostSupported(Boost type, bool* _aidl_return) {
     LOG(INFO) << "Power isBoostSupported: " << static_cast<int32_t>(type);
-    *_aidl_return = false;
+    *_aidl_return = (type == Boost::INTERACTION);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -277,7 +282,7 @@ int64_t bitsForEnum() {
 ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
     static SupportInfo supportInfo = {
                                     .usesSessions = true,
-                                    .boosts = 0b0,
+                                    .boosts = 0b1, // INTERACTION
                                     .modes = 0b10001100,
                                     .sessionHints = 0b1111101111,
                                     .sessionModes = 0b0011,
