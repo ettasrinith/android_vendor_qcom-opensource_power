@@ -41,7 +41,6 @@ cc_binary {
 
     include_dirs: [
         "external/libxml2/include",
-        "external/icu/icu4c/source/common",
     ],
 
     header_libs: [
@@ -102,7 +101,6 @@ cc_fuzz {
 
     include_dirs: [
         "external/libxml2/include",
-        "external/icu/icu4c/source/common",
     ],
 
     header_libs: [
