@@ -51,7 +51,10 @@ static const char *pkg = "QTI PowerHAL";
 #include "PowerHintSession.h"
 #include "Laminar.h"
 
+#include <android-base/file.h>
 #include <android-base/logging.h>
+#include <chrono>
+#include <mutex>
 #include <aidl/android/hardware/power/BnPower.h>
 
 #include <android-base/logging.h>
@@ -186,6 +189,32 @@ ndk::ScopedAStatus Power::isBoostSupported(Boost type, bool* _aidl_return) {
     return ndk::ScopedAStatus::ok();
 }
 
+// Probe perf-HAL headroom so advertised support is honest. Re-probes at
+// most once a minute until the perf service answers, so a perfd that
+// starts late is still picked up.
+static bool headroomSupported(bool gpu) {
+    static std::mutex sLock;
+    static int sCpuState = -1;
+    static int sGpuState = -1;
+    static std::chrono::steady_clock::time_point sNextProbe{};
+    std::lock_guard<std::mutex> lock(sLock);
+    int& state = gpu ? sGpuState : sCpuState;
+    if (state == 1) return true;
+    const auto now = std::chrono::steady_clock::now();
+    if (state == 0 && now < sNextProbe) return false;
+    int probe;
+    if (gpu) {
+        int args[] = {GPU_HEADROOM_AVG, 1};
+        probe = send_perf_get_feedback_extn(VENDOR_FEEDBACK_GPU_HEADROOM, pkg, 2, args);
+    } else {
+        int args[] = {CPU_HEADROOM_TOTAL, 1};
+        probe = send_perf_get_feedback_extn(VENDOR_FEEDBACK_CPU_HEADROOM, pkg, 2, args);
+    }
+    state = probe >= 0 ? 1 : 0;
+    if (state == 0) sNextProbe = now + std::chrono::minutes(1);
+    return state == 1;
+}
+
 ndk::ScopedAStatus Power::getCpuHeadroom(const CpuHeadroomParams& cpuHeadroomParams, CpuHeadroomResult* cpuHeadroomResult) {
     int durationMillis = cpuHeadroomParams.calculationWindowMillis;
     if (durationMillis > CPU_MAX_DURATION_MS) {
@@ -201,7 +230,7 @@ ndk::ScopedAStatus Power::getCpuHeadroom(const CpuHeadroomParams& cpuHeadroomPar
         static bool sCpuLogged = false;
         if (!sCpuLogged) LOG(ERROR) << "Failed to get CPU headroom";
         sCpuLogged = true;
-        return ndk::ScopedAStatus::ok();
+        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
     cpuHeadroomResult->set<CpuHeadroomResult::Tag::globalHeadroom>(static_cast<float>(headroom));
     return ndk::ScopedAStatus::ok();
@@ -230,7 +259,7 @@ ndk::ScopedAStatus Power::getGpuHeadroom(const GpuHeadroomParams& gpuHeadroomPar
        static bool sGpuLogged = false;
         if (!sGpuLogged) LOG(ERROR) << "Failed to get GPU headroom";
         sGpuLogged = true;
-       return ndk::ScopedAStatus::ok();
+       return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
     gpuHeadroomResult->set<GpuHeadroomResult::Tag::globalHeadroom>(static_cast<float>(headroom));
     return ndk::ScopedAStatus::ok();
@@ -253,8 +282,20 @@ ndk::ScopedAStatus Power::createHintSessionWithConfig(
         SessionTag tag, SessionConfig* config, std::shared_ptr<IPowerHintSession>* _aidl_return)
 {
     LOG(INFO) << "Power createHintSessionWithConfig";
-    if (tag != SessionTag::OTHER && tag != SessionTag::SURFACEFLINGER && tag != SessionTag::HWUI && tag != SessionTag::GAME) {
-       return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    // Accept every advertised tag; map anything else to OTHER instead of
+    // failing config creation (the framework otherwise falls back to
+    // untagged sessions globally).
+    switch (tag) {
+        case SessionTag::OTHER:
+        case SessionTag::SURFACEFLINGER:
+        case SessionTag::HWUI:
+        case SessionTag::APP:
+        case SessionTag::GAME:
+        case SessionTag::SYSUI:
+            break;
+        default:
+            tag = SessionTag::OTHER;
+            break;
     }
     if (threadIds.empty()) {
         LOG(ERROR) << "Error: threadIds.size() shouldn't be 0";
@@ -294,13 +335,13 @@ int64_t bitsForEnum() {
  * https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/power/aidl/android/hardware/power
  */
 ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
-    static SupportInfo supportInfo = {
+    SupportInfo supportInfo = {
                                     .usesSessions = true,
                                     .boosts = 0b1, // INTERACTION
                                     .modes = 0b11000000, // EXPENSIVE_RENDERING(6)+INTERACTIVE(7); SUSTAINED(2) and FIXED(3) bits clear (unadvertised)
                                     .sessionHints = 0b1111101111,
                                     .sessionModes = 0b0011,
-                                    .sessionTags = 0b001111,
+                                    .sessionTags = 0b111111, // OTHER|SURFACEFLINGER|HWUI|APP|GAME|SYSUI (unknown tags map to OTHER)
                                     .compositionData = {
                                             .isSupported = false,
                                             .disableGpuFences = false,
@@ -308,8 +349,8 @@ ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
                                             .alwaysBatch = false,
                                     },
                                     .headroom = {
-                                            .isCpuSupported = true,
-                                            .isGpuSupported = true,
+                                            .isCpuSupported = headroomSupported(false),
+                                            .isGpuSupported = headroomSupported(true),
                                             .cpuMinIntervalMillis = 1000,
                                             .gpuMinIntervalMillis = 1000,
                                             .cpuMinCalculationWindowMillis = CPU_MIN_DURATION_MS,
